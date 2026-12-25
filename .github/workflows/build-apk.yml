@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       app_name:
-        description: App Name
+        description: "App Name"
         required: true
-        default: PrivatePay SMS
+        default: "PrivatePay SMS"
       package_name:
-        description: Package Name
+        description: "Package Name"
         required: true
-        default: com.privatepay.sms
+        default: "com.privatepay.sms"
       tag_name:
-        description: Release Tag
+        description: "Release Tag"
         required: true
-        default: v1.1.0
+        default: "v1.1.2"
 
 permissions:
   contents: write
@@ -30,67 +30,29 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Extract uploaded source ZIP
+      - name: Check repo & extract ZIP
         run: |
           set -e
-          rm -rf src_build
-          mkdir -p src_build
+          ls -la builds || true
+          rm -rf src_build && mkdir -p src_build
           ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: builds/ folder e kono .zip file pawa jayni."
-            exit 1
-          fi
-          echo "Using ZIP: $ZIP_FILE"
+          test -n "$ZIP_FILE"
           unzip -q "$ZIP_FILE" -d src_build
+          find src_build -maxdepth 4
 
-      - name: Apply App Name and Package Name
-        env:
-          APP_NAME: ${{ inputs.app_name }}
-          PACKAGE_NAME: ${{ inputs.package_name }}
+      - name: Build Debug APK (test)
         run: |
           set -e
-          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
-          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
-          echo "Project root: $PROJECT_ROOT"
-
-          STRINGS_FILE=$(find "$PROJECT_ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1)
-          if [ -z "$STRINGS_FILE" ]; then
-            echo "ERROR: strings.xml pawa jayni."
-            exit 1
-          fi
-
-          python3 -c 'import os, re; p = os.environ["STRINGS_FILE"]; n = os.environ["APP_NAME"]; s = open(p, encoding="utf-8").read(); s = re.sub(r"(<string\s+name=\"app_name\">)[^<]*(</string>)", r"\g<1>" + n + r"\g<2>", s, count=1); open(p, "w", encoding="utf-8").write(s)' STRINGS_FILE="$STRINGS_FILE"
-
-          GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
-          if [ -n "$GRADLE_FILE" ]; then
-            python3 -c 'import os, re; p = os.environ["GRADLE_FILE"]; pkg = os.environ["PACKAGE_NAME"]; s = open(p, encoding="utf-8").read(); s = re.sub(r"applicationId\s*=?\s*[\"'\''][^\"'\'']+[\"'\'']", "applicationId \"" + pkg + "\"", s, count=1); open(p, "w", encoding="utf-8").write(s)' GRADLE_FILE="$GRADLE_FILE"
-          fi
-
-      - name: Apply Custom Logo
-        run: |
-          set -e
-          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
-          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
-          if [ -f assets/logo.png ]; then
-            for d in $(find "$PROJECT_ROOT" -path "*/src/main/res/mipmap-*" -type d); do
-              cp assets/logo.png "$d/ic_launcher.png" || true
-              cp assets/logo.png "$d/ic_launcher_round.png" || true
-            done
-          fi
-
-      - name: Build APK
-        run: |
-          set -e
-          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
-          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
-          cd "$PROJECT_ROOT"
+          ROOT=$(find src_build -maxdepth 3 -name "gradlew" | head -n 1 | xargs -r dirname)
+          test -n "$ROOT"
+          cd "$ROOT"
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleDebug --no-daemon
 
-      - name: Upload APK to GitHub Release
+      - name: Upload APK to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name }}
-          files: src_build/**/app/build/outputs/apk/release/*.apk
+          files: src_build/**/app/build/outputs/apk/debug/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
