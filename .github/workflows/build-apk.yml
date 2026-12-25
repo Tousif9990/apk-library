@@ -25,27 +25,85 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Check repo & extract ZIP
+      - name: Check & Extract ZIP
         run: |
-          set -e
-          ls -la builds || true
-          rm -rf src_build && mkdir -p src_build
+          echo "=== Checking builds directory ==="
+          ls -la builds || { echo "builds/ directory not found"; exit 1; }
+
           ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
-          test -n "$ZIP_FILE"
-          unzip -q "$ZIP_FILE" -d src_build
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: No .zip file found in builds/"
+            exit 1
+          fi
+
+          echo "Extracting: $ZIP_FILE"
+          rm -rf src_build && mkdir -p src_build
+          unzip -q "$ZIP_FILE" -d src_build || { echo "ERROR: unzip failed"; exit 1; }
+
+          echo "=== Extracted structure ==="
           find src_build -maxdepth 4
 
-      - name: Build Debug APK (test)
+      - name: Apply App Name, Package Name & Logo
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          set -e
-          ROOT=$(find src_build -maxdepth 3 -name "gradlew" | head -n 1 | xargs -r dirname)
-          test -n "$ROOT"
-          cd "$ROOT"
+          ROOT=$(find src_build -maxdepth 4 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
+          ROOT="${ROOT:-src_build}"
+          echo "Project root: $ROOT"
+
+          STRINGS_FILE=$(find "$ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1 || true)
+          if [ -z "$STRINGS_FILE" ]; then
+            echo "ERROR: strings.xml not found"
+            exit 1
+          fi
+          echo "Updating: $STRINGS_FILE"
+
+          python3 -c '
+import os, re
+p = os.environ["STRINGS_FILE"]
+name = os.environ["APP_NAME"]
+data = open(p, encoding="utf-8").read()
+new_data, count = re.subn(r"(<string\s+name=\"app_name\">)[^<]*(</string>)", lambda m: m.group(1) + name + m.group(2), data, count=1)
+if count == 0:
+    new_data = re.sub(r"</resources>", f"    <string name=\"app_name\">{name}</string>\n</resources>", data, count=1)
+open(p, "w", encoding="utf-8").write(new_data)
+' STRINGS_FILE="$STRINGS_FILE"
+
+          GRADLE_FILE=$(find "$ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
+          if [ -n "$GRADLE_FILE" ]; then
+            echo "Updating: $GRADLE_FILE"
+            python3 -c '
+import os, re
+p = os.environ["GRADLE_FILE"]
+pkg = os.environ["PACKAGE_NAME"]
+data = open(p, encoding="utf-8").read()
+data = re.sub(r"applicationId\s*=?\s*[\"'\''][^\"'\'']+[\"'\'']", "applicationId \"" + pkg + "\"", data, count=1)
+open(p, "w", encoding="utf-8").write(data)
+' GRADLE_FILE="$GRADLE_FILE"
+          fi
+
+          if [ -f assets/logo.png ]; then
+            for d in $(find "$ROOT" -path "*/src/main/res/mipmap-*" -type d); do
+              cp assets/logo.png "$d/ic_launcher.png" 2>/dev/null || true
+              cp assets/logo.png "$d/ic_launcher_round.png" 2>/dev/null || true
+            done
+          fi
+
+      - name: Build APK
+        run: |
+          ROOT=$(find src_build -maxdepth 4 -name "gradlew" | head -n 1 || true)
+          if [ -z "$ROOT" ]; then
+            echo "ERROR: gradlew not found inside ZIP"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$ROOT")
+          cd "$PROJECT_DIR"
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
