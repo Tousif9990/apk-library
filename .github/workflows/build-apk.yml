@@ -41,11 +41,13 @@ jobs:
           fi
           echo "Using ZIP: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d src_build
-          find src_build -maxdepth 4 -name "strings.xml" || true
 
       - name: Apply App Name, Package Name & Logo
-        shell: bash
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
+          set -e
           PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
           PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
           echo "Project root: $PROJECT_ROOT"
@@ -56,28 +58,28 @@ jobs:
             exit 1
           fi
 
-          python3 - "$STRINGS_FILE" "${{ inputs.app_name }}" <<'PY'
-          import pathlib, re, sys
-          path = pathlib.Path(sys.argv[1])
-          app_name = sys.argv[2]
-          xml = path.read_text(encoding="utf-8")
-          if re.search(r'<string\s+name="app_name">.*?</string>', xml, flags=re.S):
-              xml = re.sub(r'(<string\s+name="app_name">).*?(</string>)', rf'\g<1>{app_name}\g<2>', xml, count=1, flags=re.S)
-          else:
-              xml = re.sub(r'</resources>', f'    <string name="app_name">{app_name}</string>\n</resources>', xml, count=1)
-          path.write_text(xml, encoding="utf-8")
-          PY
+          python3 -c '
+import pathlib, re, os
+p = pathlib.Path(os.environ["STRINGS_FILE_PATH"])
+name = os.environ["APP_NAME"]
+xml = p.read_text(encoding="utf-8")
+if re.search(r"<string\s+name=\"app_name\">.*?</string>", xml, flags=re.S):
+    xml = re.sub(r"(<string\s+name=\"app_name\">).*?(</string>)", lambda m: m.group(1) + name + m.group(2), xml, count=1, flags=re.S)
+else:
+    xml = re.sub(r"</resources>", f"    <string name=\"app_name\">{name}</string>\n</resources>", xml, count=1)
+p.write_text(xml, encoding="utf-8")
+' STRINGS_FILE_PATH="$STRINGS_FILE"
 
-          GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1)
+          GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
           if [ -n "$GRADLE_FILE" ]; then
-            python3 - "$GRADLE_FILE" "${{ inputs.package_name }}" <<'PY'
-            import pathlib, re, sys
-            path = pathlib.Path(sys.argv[1])
-            pkg = sys.argv[2]
-            txt = path.read_text(encoding="utf-8")
-            txt = re.sub(r'(applicationId\s*=?\s*["\'])([^"\']+)(["\'])', rf'\g<1>{pkg}\g<3>', txt, count=1)
-            path.write_text(txt, encoding="utf-8")
-            PY
+            GRADLE_FILE_PATH="$GRADLE_FILE" python3 -c '
+import pathlib, re, os
+p = pathlib.Path(os.environ["GRADLE_FILE_PATH"])
+pkg = os.environ["PACKAGE_NAME"]
+txt = p.read_text(encoding="utf-8")
+txt = re.sub(r"(applicationId\s*=?\s*[\x27\"])([^\x27\"]+)([\x27\"])", lambda m: m.group(1) + pkg + m.group(3), txt, count=1)
+p.write_text(txt, encoding="utf-8")
+'
           fi
 
           if [ -f assets/logo.png ]; then
@@ -89,6 +91,7 @@ jobs:
 
       - name: Build APK
         run: |
+          set -e
           PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
           PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
           cd "$PROJECT_ROOT"
