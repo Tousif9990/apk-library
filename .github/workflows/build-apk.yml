@@ -11,14 +11,13 @@ on:
         description: 'Package Name'
         required: true
         default: 'com.privatepay.sms'
-      logo_base64:
-        description: 'PNG Logo Base64 (optional)'
-        required: false
-        default: ''
       tag_name:
         description: 'Release Tag'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -31,29 +30,75 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Extract uploaded source ZIP
+        run: |
+          rm -rf src_build
+          mkdir -p src_build
+          ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: builds/ ফোল্ডারে কোনো .zip ফাইল পাওয়া যায়নি।"
+            exit 1
+          fi
+          echo "Using ZIP: $ZIP_FILE"
+          unzip -q "$ZIP_FILE" -d src_build
+          find src_build -maxdepth 4 -name "strings.xml" || true
+
       - name: Apply App Name, Package Name & Logo
         shell: bash
         run: |
-          APP_NAME="${{ inputs.app_name }}"
-          PKG="${{ inputs.package_name }}"
+          PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
+          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
+          echo "Project root: $PROJECT_ROOT"
 
-          # strings.xml আপডেট
-          sed -i "s|<string name=\"app_name\">.*</string>|<string name=\"app_name\">${APP_NAME}</string>|g" app/src/main/res/values/strings.xml
-
-          # applicationId আপডেট (Groovy/Kotlin DSL অনুযায়ী সামঞ্জস্য করে নিন)
-          sed -i "s|applicationId \".*\"|applicationId \"${PKG}\"|g" app/build.gradle
-
-          if [ -n "${{ inputs.logo_base64 }}" ]; then
-            echo "${{ inputs.logo_base64 }}" | base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          STRINGS_FILE=$(find "$PROJECT_ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1)
+          if [ -z "$STRINGS_FILE" ]; then
+            echo "ERROR: ZIP-এর ভেতরে strings.xml পাওয়া যায়নি।"
+            exit 1
           fi
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease
+          python3 - "$STRINGS_FILE" "${{ inputs.app_name }}" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          app_name = sys.argv[2]
+          xml = path.read_text(encoding="utf-8")
+          if re.search(r'<string\s+name="app_name">.*?</string>', xml, flags=re.S):
+              xml = re.sub(r'(<string\s+name="app_name">).*?(</string>)', rf'\g<1>{app_name}\g<2>', xml, count=1, flags=re.S)
+          else:
+              xml = re.sub(r'</resources>', f'    <string name="app_name">{app_name}</string>\n</resources>', xml, count=1)
+          path.write_text(xml, encoding="utf-8")
+          PY
+
+          GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1)
+          if [ -n "$GRADLE_FILE" ]; then
+            python3 - "$GRADLE_FILE" "${{ inputs.package_name }}" <<'PY'
+            import pathlib, re, sys
+            path = pathlib.Path(sys.argv[1])
+            pkg = sys.argv[2]
+            txt = path.read_text(encoding="utf-8")
+            txt = re.sub(r'(applicationId\s*=?\s*["\'])([^"\']+)(["\'])', rf'\g<1>{pkg}\g<3>', txt, count=1)
+            path.write_text(txt, encoding="utf-8")
+            PY
+          fi
+
+          if [ -f assets/logo.png ]; then
+            for mipmap_dir in $(find "$PROJECT_ROOT" -path "*/src/main/res/mipmap-*" -type d); do
+              cp assets/logo.png "$mipmap_dir/ic_launcher.png" || true
+              cp assets/logo.png "$mipmap_dir/ic_launcher_round.png" || true
+            done
+          fi
+
+      - name: Build APK
+        run: |
+          PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
+          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
+          cd "$PROJECT_ROOT"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
 
       - name: Upload APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag_name }}
-          files: app/build/outputs/apk/release/*.apk
+          files: src_build/**/app/build/outputs/apk/release/*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
