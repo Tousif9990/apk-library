@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       app_name:
-        description: "App Name"
+        description: App Name
         required: true
-        default: "PrivatePay SMS"
+        default: PrivatePay SMS
       package_name:
-        description: "Package Name"
+        description: Package Name
         required: true
-        default: "com.privatepay.sms"
+        default: com.privatepay.sms
       tag_name:
-        description: "Release Tag"
+        description: Release Tag
         required: true
-        default: "v1.1.0"
+        default: v1.1.0
 
 permissions:
   contents: write
@@ -27,7 +27,7 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
+          distribution: temurin
           java-version: "17"
 
       - name: Extract uploaded source ZIP
@@ -43,13 +43,13 @@ jobs:
           echo "Using ZIP: $ZIP_FILE"
           unzip -q "$ZIP_FILE" -d src_build
 
-      - name: Apply App Name, Package Name & Logo
+      - name: Apply App Name and Package Name
         env:
           APP_NAME: ${{ inputs.app_name }}
           PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
           set -e
-          PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
+          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
           PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
           echo "Project root: $PROJECT_ROOT"
 
@@ -59,48 +59,29 @@ jobs:
             exit 1
           fi
 
+          python3 -c 'import os, re; p = os.environ["STRINGS_FILE"]; n = os.environ["APP_NAME"]; s = open(p, encoding="utf-8").read(); s = re.sub(r"(<string\s+name=\"app_name\">)[^<]*(</string>)", r"\g<1>" + n + r"\g<2>", s, count=1); open(p, "w", encoding="utf-8").write(s)' STRINGS_FILE="$STRINGS_FILE"
+
           GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
+          if [ -n "$GRADLE_FILE" ]; then
+            python3 -c 'import os, re; p = os.environ["GRADLE_FILE"]; pkg = os.environ["PACKAGE_NAME"]; s = open(p, encoding="utf-8").read(); s = re.sub(r"applicationId\s*=?\s*[\"'\''][^\"'\'']+[\"'\'']", "applicationId \"" + pkg + "\"", s, count=1); open(p, "w", encoding="utf-8").write(s)' GRADLE_FILE="$GRADLE_FILE"
+          fi
 
-          export STRINGS_FILE GRADLE_FILE
-          python3 - <<'EOF'
-import os, pathlib, re
-
-strings_path = pathlib.Path(os.environ["STRINGS_FILE"])
-app_name = os.environ["APP_NAME"]
-xml = strings_path.read_text(encoding="utf-8")
-
-pattern = r'(<string\s+name="app_name">).*?(</string>)'
-if re.search(pattern, xml, flags=re.S):
-    xml = re.sub(pattern, lambda m: m.group(1) + app_name + m.group(2), xml, count=1, flags=re.S)
-else:
-    xml = re.sub(r'</resources>', f'    <string name="app_name">{app_name}</string>\n</resources>', xml, count=1)
-strings_path.write_text(xml, encoding="utf-8")
-
-gradle_env = os.environ.get("GRADLE_FILE", "")
-if gradle_env:
-    gradle_path = pathlib.Path(gradle_env)
-    pkg = os.environ["PACKAGE_NAME"]
-    txt = gradle_path.read_text(encoding="utf-8")
-    txt = re.sub(
-        r'(applicationId\s*=?\s*[\x27"])([^\x27"]+)([\x27"])',
-        lambda m: m.group(1) + pkg + m.group(3),
-        txt,
-        count=1,
-    )
-    gradle_path.write_text(txt, encoding="utf-8")
-EOF
-
+      - name: Apply Custom Logo
+        run: |
+          set -e
+          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
+          PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
           if [ -f assets/logo.png ]; then
-            for mipmap_dir in $(find "$PROJECT_ROOT" -path "*/src/main/res/mipmap-*" -type d); do
-              cp assets/logo.png "$mipmap_dir/ic_launcher.png" || true
-              cp assets/logo.png "$mipmap_dir/ic_launcher_round.png" || true
+            for d in $(find "$PROJECT_ROOT" -path "*/src/main/res/mipmap-*" -type d); do
+              cp assets/logo.png "$d/ic_launcher.png" || true
+              cp assets/logo.png "$d/ic_launcher_round.png" || true
             done
           fi
 
       - name: Build APK
         run: |
           set -e
-          PROJECT_ROOT=$(find src_build -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 | xargs -r dirname)
+          PROJECT_ROOT=$(find src_build -maxdepth 3 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
           PROJECT_ROOT="${PROJECT_ROOT:-src_build}"
           cd "$PROJECT_ROOT"
           chmod +x gradlew
