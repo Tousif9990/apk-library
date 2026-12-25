@@ -1,3 +1,4 @@
+
 name: Build PrivatePay APK
 
 on:
@@ -7,10 +8,12 @@ on:
         description: "App Name"
         required: true
         default: "PrivatePay SMS"
+
       package_name:
         description: "Package Name"
         required: true
         default: "com.privatepay.sms"
+
       tag_name:
         description: "Release Tag"
         required: true
@@ -22,95 +25,94 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v5
+    steps:
+      # Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Setup Java
+      - name: Setup Java
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      - name: Check & Extract ZIP
+      # Find and extract ZIP
+      - name: Extract source ZIP
+        shell: bash
         run: |
-          echo "=== Checking builds directory ==="
-          ls -la builds || { echo "builds/ directory not found"; exit 1; }
+          set -euo pipefail
 
-          ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
+          if [ ! -d "builds" ]; then
+            echo "::error::builds folder not found!"
+            exit 1
+          fi
+
+          ZIP_FILE=$(find builds -maxdepth 1 -type f -iname "*.zip" \
+            -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2-)
+
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: No .zip file found in builds/"
+            echo "::error::No ZIP file found inside builds folder!"
             exit 1
           fi
 
-          echo "Extracting: $ZIP_FILE"
-          rm -rf src_build && mkdir -p src_build
-          unzip -q "$ZIP_FILE" -d src_build || { echo "ERROR: unzip failed"; exit 1; }
+          echo "Found ZIP: $ZIP_FILE"
 
-          echo "=== Extracted structure ==="
-          find src_build -maxdepth 4
+          rm -rf src_build
+          mkdir -p src_build
 
-      - name: Apply App Name, Package Name & Logo
-        env:
-          APP_NAME: ${{ inputs.app_name }}
-          PACKAGE_NAME: ${{ inputs.package_name }}
+          unzip -q "$ZIP_FILE" -d src_build
+
+          echo "ZIP extracted successfully."
+
+      # Build APK
+      - name: Build Debug APK
+        id: build
+        shell: bash
         run: |
-          ROOT=$(find src_build -maxdepth 4 -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
-          ROOT="${ROOT:-src_build}"
-          echo "Project root: $ROOT"
+          set -euo pipefail
 
-          STRINGS_FILE=$(find "$ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1 || true)
-          if [ -z "$STRINGS_FILE" ]; then
-            echo "ERROR: strings.xml not found"
+          WRAPPER=$(find "$GITHUB_WORKSPACE/src_build" \
+            -type f -name "gradlew" -print -quit)
+
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::gradlew not found! Check your ZIP file structure."
             exit 1
           fi
-          echo "Updating: $STRINGS_FILE"
 
-          python3 -c '
-import os, re
-p = os.environ["STRINGS_FILE"]
-name = os.environ["APP_NAME"]
-data = open(p, encoding="utf-8").read()
-new_data, count = re.subn(r"(<string\s+name=\"app_name\">)[^<]*(</string>)", lambda m: m.group(1) + name + m.group(2), data, count=1)
-if count == 0:
-    new_data = re.sub(r"</resources>", f"    <string name=\"app_name\">{name}</string>\n</resources>", data, count=1)
-open(p, "w", encoding="utf-8").write(new_data)
-' STRINGS_FILE="$STRINGS_FILE"
+          ROOT=$(dirname "$WRAPPER")
 
-          GRADLE_FILE=$(find "$ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
-          if [ -n "$GRADLE_FILE" ]; then
-            echo "Updating: $GRADLE_FILE"
-            python3 -c '
-import os, re
-p = os.environ["GRADLE_FILE"]
-pkg = os.environ["PACKAGE_NAME"]
-data = open(p, encoding="utf-8").read()
-data = re.sub(r"applicationId\s*=?\s*[\"'\''][^\"'\'']+[\"'\'']", "applicationId \"" + pkg + "\"", data, count=1)
-open(p, "w", encoding="utf-8").write(data)
-' GRADLE_FILE="$GRADLE_FILE"
-          fi
+          echo "Gradle project: $ROOT"
 
-          if [ -f assets/logo.png ]; then
-            for d in $(find "$ROOT" -path "*/src/main/res/mipmap-*" -type d); do
-              cp assets/logo.png "$d/ic_launcher.png" 2>/dev/null || true
-              cp assets/logo.png "$d/ic_launcher_round.png" 2>/dev/null || true
-            done
-          fi
+          cd "$ROOT"
 
-      - name: Build APK
-        run: |
-          ROOT=$(find src_build -maxdepth 4 -name "gradlew" | head -n 1 || true)
-          if [ -z "$ROOT" ]; then
-            echo "ERROR: gradlew not found inside ZIP"
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$ROOT")
-          cd "$PROJECT_DIR"
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
 
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+          APK_PATH=$(find "$ROOT" -type f \
+            -path "*/build/outputs/apk/debug/*.apk" -print -quit)
+
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::APK file was not generated!"
+            exit 1
+          fi
+
+          echo "APK found: $APK_PATH"
+
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/PrivatePay.apk"
+
+          echo "apk_path=$GITHUB_WORKSPACE/PrivatePay.apk" >> "$GITHUB_OUTPUT"
+
+      # Upload APK to GitHub Release
       - name: Upload APK to Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag_name }}
-          files: src_build/**/app/build/outputs/apk/debug/*.apk
+          name: ${{ inputs.app_name }} ${{ inputs.tag_name }}
+          files: ${{ steps.build.outputs.apk_path }}
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
