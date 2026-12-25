@@ -1,6 +1,14 @@
 name: Build PrivatePay APK
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "builds/*.zip"
+      - "builds/**/*.zip"
+      - "assets/logo.png"
+      - ".github/workflows/build-apk.yml"
   workflow_dispatch:
     inputs:
       app_name:
@@ -12,146 +20,220 @@ on:
         required: true
         default: "com.privatepay.sms"
       tag_name:
-        description: "Release Tag"
+        description: "Release Tag (manual runs)"
         required: true
         default: "v1.1.3"
       build_type:
-        description: "release or debug (fallback auto)"
+        description: "This workflow currently creates a signed debug APK"
         required: false
-        default: "release"
+        default: "debug"
 
 permissions:
   contents: write
 
+concurrency:
+  group: privatepay-apk-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Prepare Source (ZIP -> Release Fallback -> Repo Fallback)
+      - name: Set up compatible Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.13"
+
+      - name: Prepare Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf src_build
+          mkdir -p src_build
+
+          ZIP_FILE="$(find builds -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: No source ZIP found in builds/."
+            exit 1
+          fi
+
+          echo "Using source archive: $ZIP_FILE"
+          unzip -t "$ZIP_FILE"
+          unzip -q "$ZIP_FILE" -d src_build
+
+          PROJECT_ROOT="$(find src_build -type f \\( -name 'settings.gradle' -o -name 'settings.gradle.kts' \\) -print -quit | xargs -r dirname)"
+
+          if [ -z "$PROJECT_ROOT" ] || [ ! -f "$PROJECT_ROOT/app/build.gradle.kts" ] && [ ! -f "$PROJECT_ROOT/app/build.gradle" ]; then
+            echo "ERROR: Android Gradle project or app module was not found in the ZIP."
+            find src_build -maxdepth 5 -type f | sort
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Android project root: $PROJECT_ROOT"
+          find "$PROJECT_ROOT" -maxdepth 4 -type f \\( -name 'settings.gradle*' -o -name 'build.gradle*' -o -name 'AndroidManifest.xml' \\) -print
+
+      - name: Resolve app metadata
+        shell: bash
+        env:
+          INPUT_APP_NAME: ${{ github.event.inputs.app_name }}
+          INPUT_PACKAGE_NAME: ${{ github.event.inputs.package_name }}
+          INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import re
+
+          workflow = open(".github/workflows/build-apk.yml", encoding="utf-8").read()
+
+          def default_value(key, fallback):
+              pattern = (
+                  rf"(?ms)^      {re.escape(key)}:\\s*\\n"
+                  rf"(?:(?!^      [A-Za-z0-9_-]+:\\s*$).)*?"
+                  rf"^        default:\\s*(.*?)\\s*$"
+              )
+              match = re.search(pattern, workflow)
+              if not match:
+                  return fallback
+              value = match.group(1).strip()
+              if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                  value = value[1:-1]
+              return value or fallback
+
+          app_name = os.environ.get("INPUT_APP_NAME", "").strip() or default_value("app_name", "PrivatePay SMS")
+          package_name = os.environ.get("INPUT_PACKAGE_NAME", "").strip() or default_value("package_name", "com.privatepay.sms")
+
+          if not app_name or len(app_name) > 80 or "\\n" in app_name or "\\r" in app_name:
+              raise SystemExit("Invalid app name: use 1-80 characters on one line.")
+
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+", package_name):
+              raise SystemExit("Invalid package name. Example: com.example.myapp")
+
+          if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              tag_name = os.environ.get("INPUT_TAG_NAME", "").strip() or default_value("tag_name", "v1.1.3")
+          else:
+              tag_name = "build-" + os.environ["GITHUB_RUN_NUMBER"]
+
+          if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", tag_name):
+              raise SystemExit("Invalid release tag name.")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"APP_NAME={app_name}\\n")
+              env_file.write(f"PACKAGE_NAME={package_name}\\n")
+              env_file.write(f"TAG_NAME={tag_name}\\n")
+
+          print(f"App name: {app_name}")
+          print(f"Package name: {package_name}")
+          print(f"Build tag: {tag_name}")
+          PY
+
+      - name: Apply app name and package name
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          export PROJECT_ROOT APP_NAME PACKAGE_NAME
+
+          python3 <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from xml.sax.saxutils import escape
+
+          root = Path(os.environ["PROJECT_ROOT"])
+          app_name = os.environ["APP_NAME"]
+          package_name = os.environ["PACKAGE_NAME"]
+
+          strings_file = root / "app/src/main/res/values/strings.xml"
+          if strings_file.exists():
+              xml = strings_file.read_text(encoding="utf-8")
+              escaped_name = escape(app_name)
+              pattern = r'(<string\\s+name="app_name">)[^<]*(</string>)'
+              updated, count = re.subn(pattern, lambda m: m.group(1) + escaped_name + m.group(2), xml, count=1)
+              if count == 0:
+                  if "</resources>" not in xml:
+                      raise SystemExit("strings.xml has no closing </resources> tag.")
+                  updated = xml.replace("</resources>", f'    <string name="app_name">{escaped_name}</string>\\n</resources>', 1)
+              strings_file.write_text(updated, encoding="utf-8")
+
+          manifest_file = root / "app/src/main/AndroidManifest.xml"
+          if manifest_file.exists():
+              manifest = manifest_file.read_text(encoding="utf-8")
+              manifest = re.sub(r'android:label="[^"]+"', 'android:label="@string/app_name"', manifest, count=1)
+              manifest_file.write_text(manifest, encoding="utf-8")
+
+          gradle_files = [root / "app/build.gradle.kts", root / "app/build.gradle"]
+          gradle_file = next((p for p in gradle_files if p.exists()), None)
+          if gradle_file is None:
+              raise SystemExit("App module Gradle file was not found.")
+
+          gradle_text = gradle_file.read_text(encoding="utf-8")
+          pattern = r'(?m)^(\\s*applicationId\\s*(?:=\\s*)?)(?:"[^"]+"|\'[^\']+\')'
+          updated, count = re.subn(pattern, lambda m: m.group(1) + '"' + package_name + '"', gradle_text, count=1)
+          if count == 0:
+              raise SystemExit("Could not safely find applicationId in the app Gradle file.")
+          gradle_file.write_text(updated, encoding="utf-8")
+
+          print(f"Updated app name and applicationId in {root}")
+          PY
+
+      - name: Build signed debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+
+          gradle --version
+          gradle --no-daemon --stacktrace :app:assembleDebug
+
+          APK_PATH="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Gradle completed but no debug APK was produced."
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          SAFE_APP_NAME="$(printf '%s' "$APP_NAME" | tr '[:space:]' '-' | tr -cd '[:alnum:]_.-')"
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/dist/${SAFE_APP_NAME}-${TAG_NAME}-debug.apk"
+          echo "APK created: dist/${SAFE_APP_NAME}-${TAG_NAME}-debug.apk"
+          ls -lh "$GITHUB_WORKSPACE/dist"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: privatepay-debug-apk-${{ github.run_number }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          rm -rf src_build && mkdir -p src_build
-          ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
+          set -euo pipefail
 
-          if [ -z "$ZIP_FILE" ]; then
-            echo "builds/*.zip পাওয়া যায়নি, সর্বশেষ Release থেকে ZIP খোঁজা হচ্ছে..."
-            gh release list --repo "$REPO" --limit 5 --json tagName --jq '.[].tagName' | while read -r TAG; do
-              if gh release download "$TAG" --repo "$REPO" -p "*.zip" -D /tmp/rel_zip 2>/dev/null; then
-                break
-              fi
-            done
-            ZIP_FILE=$(ls -t /tmp/rel_zip/*.zip 2>/dev/null | head -n 1 || true)
-          fi
-
-          if [ -n "$ZIP_FILE" ]; then
-            echo "Extracting ZIP: $ZIP_FILE"
-            unzip -qo "$ZIP_FILE" -d src_build || true
-          fi
-
-          # ZIP-এ Android প্রজেক্ট না থাকলে repo-এর ভেতরেই আছে কি না চেক
-          if ! find src_build -name "build.gradle" -o -name "build.gradle.kts" -o -name "settings.gradle" -o -name "settings.gradle.kts" | grep -q .; then
-            echo "ZIP-এ Gradle project নেই, বর্তমান repo চেক করা হচ্ছে..."
-            rsync -a --exclude='.git' --exclude='src_build' --exclude='builds' . src_build/repo_copy || true
-          fi
-
-          echo "=== Found Gradle/Android files ==="
-          find src_build -maxdepth 6 \( -name "gradlew" -o -name "build.gradle*" -o -name "settings.gradle*" -o -name "strings.xml" \) || true
-
-      - name: Apply App Name, Package Name & Logo
-        env:
-          APP_NAME: ${{ inputs.app_name }}
-          PACKAGE_NAME: ${{ inputs.package_name }}
-        run: |
-          ROOT=$(find src_build -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname || true)
-          if [ -z "$ROOT" ]; then
-            echo "ERROR: কোনো Android/Gradle প্রজেক্ট পাওয়া যায়নি।"
-            exit 1
-          fi
-          echo "Project ROOT: $ROOT"
-
-          STRINGS_FILE=$(find "$ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1 || true)
-          if [ -n "$STRINGS_FILE" ]; then
-            STRINGS_FILE="$STRINGS_FILE" python3 -c '
-import os, re
-p = os.environ["STRINGS_FILE"]
-name = os.environ["APP_NAME"]
-txt = open(p, encoding="utf-8").read()
-new_txt, n = re.subn(r"(<string\s+name=\"app_name\">)[^<]*(</string>)", lambda m: m.group(1) + name + m.group(2), txt, count=1)
-if n == 0 and "</resources>" in txt:
-    new_txt = txt.replace("</resources>", f"    <string name=\"app_name\">{name}</string>\n</resources>", 1)
-open(p, "w", encoding="utf-8").write(new_txt)
-'
-          fi
-
-          GRADLE_FILE=$(find "$ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
-          if [ -n "$GRADLE_FILE" ]; then
-            GRADLE_FILE="$GRADLE_FILE" python3 -c '
-import os, re
-p = os.environ["GRADLE_FILE"]
-pkg = os.environ["PACKAGE_NAME"]
-txt = open(p, encoding="utf-8").read()
-txt = re.sub(r"applicationId\s*=?\s*[\"'\''][^\"'\'']+[\"'\'']", "applicationId \"" + pkg + "\"", txt, count=1)
-open(p, "w", encoding="utf-8").write(txt)
-'
-          fi
-
-          if [ -f assets/logo.png ]; then
-            for d in $(find "$ROOT" -path "*/src/main/res/mipmap-*" -type d); do
-              cp assets/logo.png "$d/ic_launcher.png" 2>/dev/null || true
-              cp assets/logo.png "$d/ic_launcher_round.png" 2>/dev/null || true
-            done
-          fi
-
-      - name: Build APK (Release -> Debug Fallback)
-        env:
-          BUILD_TYPE: ${{ inputs.build_type }}
-        run: |
-          ROOT=$(find src_build -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs -r dirname)
-          cd "$ROOT"
-
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            CMD="./gradlew"
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/*.apk --repo "$REPO" --clobber
           else
-            CMD="gradle"
+            gh release create "$TAG_NAME" dist/*.apk \\
+              --repo "$REPO" \\
+              --title "$APP_NAME ($TAG_NAME) - Debug APK" \\
+              --notes "Automatically built Android debug APK. This APK is debug-signed and intended for testing."
           fi
-
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            $CMD assembleDebug --no-daemon
-          else
-            if ! $CMD assembleRelease --no-daemon; then
-              echo "assembleRelease fail হয়েছে, assembleDebug fallback চালানো হচ্ছে..."
-              $CMD assembleDebug --no-daemon
-            fi
-          fi
-
-      - name: Upload APK Artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: privatepay-apks
-          path: |
-            src_build/**/app/build/outputs/apk/release/*.apk
-            src_build/**/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-
-      - name: Upload APK to GitHub Release
-        run: |
-          APKS=$(find src_build -path "*/app/build/outputs/apk/*/*.apk" | tr '\n' ' ')
-          if [ -z "$APKS" ]; then
-            echo "কোনো APK তৈরি হয়নি।"
-            exit 1
-          fi
-          gh release create "${{ inputs.tag_name }}" $APKS --repo "${{ github.repository }}" --generate-notes || \
-          gh release upload "${{ inputs.tag_name }}" $APKS --repo "${{ github.repository }}" --clobber
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
