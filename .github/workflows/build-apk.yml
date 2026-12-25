@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       app_name:
-        description: 'App Name'
+        description: "App Name"
         required: true
-        default: 'PrivatePay SMS'
+        default: "PrivatePay SMS"
       package_name:
-        description: 'Package Name'
+        description: "Package Name"
         required: true
-        default: 'com.privatepay.sms'
+        default: "com.privatepay.sms"
       tag_name:
-        description: 'Release Tag'
+        description: "Release Tag"
         required: true
-        default: 'v1.1.0'
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -27,16 +27,17 @@ jobs:
 
       - uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: "temurin"
+          java-version: "17"
 
       - name: Extract uploaded source ZIP
         run: |
+          set -e
           rm -rf src_build
           mkdir -p src_build
           ZIP_FILE=$(ls -t builds/*.zip 2>/dev/null | head -n 1 || true)
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: builds/ ফোল্ডারে কোনো .zip ফাইল পাওয়া যায়নি।"
+            echo "ERROR: builds/ folder e kono .zip file pawa jayni."
             exit 1
           fi
           echo "Using ZIP: $ZIP_FILE"
@@ -54,32 +55,17 @@ jobs:
 
           STRINGS_FILE=$(find "$PROJECT_ROOT" -path "*/src/main/res/values/strings.xml" | head -n 1)
           if [ -z "$STRINGS_FILE" ]; then
-            echo "ERROR: ZIP-এর ভেতরে strings.xml পাওয়া যায়নি।"
+            echo "ERROR: strings.xml pawa jayni."
             exit 1
           fi
 
-          python3 -c '
-import pathlib, re, os
-p = pathlib.Path(os.environ["STRINGS_FILE_PATH"])
-name = os.environ["APP_NAME"]
-xml = p.read_text(encoding="utf-8")
-if re.search(r"<string\s+name=\"app_name\">.*?</string>", xml, flags=re.S):
-    xml = re.sub(r"(<string\s+name=\"app_name\">).*?(</string>)", lambda m: m.group(1) + name + m.group(2), xml, count=1, flags=re.S)
-else:
-    xml = re.sub(r"</resources>", f"    <string name=\"app_name\">{name}</string>\n</resources>", xml, count=1)
-p.write_text(xml, encoding="utf-8")
-' STRINGS_FILE_PATH="$STRINGS_FILE"
+          export STRINGS_FILE
+          python3 -c 'import os, pathlib, re; p = pathlib.Path(os.environ["STRINGS_FILE"]); name = os.environ["APP_NAME"]; xml = p.read_text(encoding="utf-8"); pat = r"(<string\s+name=\"app_name\">).*?(</string>)"; xml = re.sub(pat, lambda m: m.group(1) + name + m.group(2), xml, count=1, flags=re.S) if re.search(pat, xml, flags=re.S) else re.sub(r"</resources>", "    <string name=\"app_name\">" + name + "</string>\n</resources>", xml, count=1); p.write_text(xml, encoding="utf-8")'
 
           GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
           if [ -n "$GRADLE_FILE" ]; then
-            GRADLE_FILE_PATH="$GRADLE_FILE" python3 -c '
-import pathlib, re, os
-p = pathlib.Path(os.environ["GRADLE_FILE_PATH"])
-pkg = os.environ["PACKAGE_NAME"]
-txt = p.read_text(encoding="utf-8")
-txt = re.sub(r"(applicationId\s*=?\s*[\x27\"])([^\x27\"]+)([\x27\"])", lambda m: m.group(1) + pkg + m.group(3), txt, count=1)
-p.write_text(txt, encoding="utf-8")
-'
+            export GRADLE_FILE
+            python3 -c 'import os, pathlib, re; p = pathlib.Path(os.environ["GRADLE_FILE"]); pkg = os.environ["PACKAGE_NAME"]; txt = p.read_text(encoding="utf-8"); pat = r"(applicationId\s*=?\s*[\x27\"])([^\x27\"]+)([\x27\"])"; txt = re.sub(pat, lambda m: m.group(1) + pkg + m.group(3), txt, count=1); p.write_text(txt, encoding="utf-8")'
           fi
 
           if [ -f assets/logo.png ]; then
