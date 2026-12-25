@@ -59,14 +59,36 @@ jobs:
             exit 1
           fi
 
-          export STRINGS_FILE
-          python3 -c 'import os, pathlib, re; p = pathlib.Path(os.environ["STRINGS_FILE"]); name = os.environ["APP_NAME"]; xml = p.read_text(encoding="utf-8"); pat = r"(<string\s+name=\"app_name\">).*?(</string>)"; xml = re.sub(pat, lambda m: m.group(1) + name + m.group(2), xml, count=1, flags=re.S) if re.search(pat, xml, flags=re.S) else re.sub(r"</resources>", "    <string name=\"app_name\">" + name + "</string>\n</resources>", xml, count=1); p.write_text(xml, encoding="utf-8")'
-
           GRADLE_FILE=$(find "$PROJECT_ROOT" -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" | head -n 1 || true)
-          if [ -n "$GRADLE_FILE" ]; then
-            export GRADLE_FILE
-            python3 -c 'import os, pathlib, re; p = pathlib.Path(os.environ["GRADLE_FILE"]); pkg = os.environ["PACKAGE_NAME"]; txt = p.read_text(encoding="utf-8"); pat = r"(applicationId\s*=?\s*[\x27\"])([^\x27\"]+)([\x27\"])"; txt = re.sub(pat, lambda m: m.group(1) + pkg + m.group(3), txt, count=1); p.write_text(txt, encoding="utf-8")'
-          fi
+
+          export STRINGS_FILE GRADLE_FILE
+          python3 - <<'EOF'
+import os, pathlib, re
+
+strings_path = pathlib.Path(os.environ["STRINGS_FILE"])
+app_name = os.environ["APP_NAME"]
+xml = strings_path.read_text(encoding="utf-8")
+
+pattern = r'(<string\s+name="app_name">).*?(</string>)'
+if re.search(pattern, xml, flags=re.S):
+    xml = re.sub(pattern, lambda m: m.group(1) + app_name + m.group(2), xml, count=1, flags=re.S)
+else:
+    xml = re.sub(r'</resources>', f'    <string name="app_name">{app_name}</string>\n</resources>', xml, count=1)
+strings_path.write_text(xml, encoding="utf-8")
+
+gradle_env = os.environ.get("GRADLE_FILE", "")
+if gradle_env:
+    gradle_path = pathlib.Path(gradle_env)
+    pkg = os.environ["PACKAGE_NAME"]
+    txt = gradle_path.read_text(encoding="utf-8")
+    txt = re.sub(
+        r'(applicationId\s*=?\s*[\x27"])([^\x27"]+)([\x27"])',
+        lambda m: m.group(1) + pkg + m.group(3),
+        txt,
+        count=1,
+    )
+    gradle_path.write_text(txt, encoding="utf-8")
+EOF
 
           if [ -f assets/logo.png ]; then
             for mipmap_dir in $(find "$PROJECT_ROOT" -path "*/src/main/res/mipmap-*" -type d); do
